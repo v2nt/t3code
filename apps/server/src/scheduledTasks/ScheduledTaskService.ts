@@ -60,6 +60,7 @@ import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
@@ -132,6 +133,11 @@ const isThreadLaunchError = Schema.is(ThreadLaunchService.ThreadLaunchError);
 const isOrchestratorThreadMovedError = Schema.is(OrchestratorThreadMovedError);
 const PROMPT_TOO_LONG = "The filled-in prompt is too long.";
 const GATE_TIMEOUT = "60 seconds";
+const releaseRetry = Schedule.exponential("1 second").pipe(
+  Schedule.modifyDelay(({ duration }) =>
+    Effect.succeed(Duration.min(duration, Duration.minutes(1))),
+  ),
+);
 const WEBHOOK_DELIVERY_RETENTION = 50;
 const WEBHOOK_DEDUPE_DELIVERY_RETENTION = 20;
 const WEBHOOK_FILTERED_DELIVERY_RETENTION = 20;
@@ -1071,7 +1077,17 @@ export const layer = Layer.effect(
             Effect.logWarning("Could not release stuck schedule task run", {
               taskId: task.id,
               cause,
-            }),
+            }).pipe(
+              // A shutdown may interrupt the retries and leave the row to startup recovery.
+              Effect.andThen(
+                effect.pipe(
+                  // oxlint-disable-next-line t3code/no-unbounded-retry -- the due scan skips 'running' rows, so one refused write (a full disk) would stop the task until a restart; ends when the write lands or shutdown interrupts it
+                  Effect.retry({ schedule: releaseRetry }),
+                  Effect.ignore,
+                  Effect.interruptible,
+                ),
+              ),
+            ),
           ),
         ),
     );

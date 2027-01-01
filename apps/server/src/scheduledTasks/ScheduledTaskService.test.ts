@@ -47,6 +47,7 @@ import {
   makeStubLaunchResult,
 } from "../../testkit/ScheduledTaskHarness.ts";
 import * as ServerConfig from "../config.ts";
+import { ServerActivation } from "../serverActivation.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -321,6 +322,60 @@ it.effect(
       assert.equal(byId.get("due-bad-date")?.last_run_status, "never");
       assert.equal(byId.get("due-bad-date")?.run_count, 0);
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("releases a failed run once a refused write is saved again", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const launched = yield* Deferred.make<void>();
+    const layer = makeScheduledTaskServiceLayer({
+      sql,
+      decorateLaunch: (real) => ({
+        ...real,
+        launch: () =>
+          Deferred.succeed(launched, undefined).pipe(
+            Effect.andThen(Effect.die(new Error("test launch failure"))),
+          ),
+      }),
+    });
+    yield* TestClock.setTime(Date.parse("2026-09-09T12:00:00.000Z"));
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert({
+        id: ScheduledTaskId.make("task:release-retry"),
+        title: "Check orchestration",
+        prompt: "Check progress",
+        enabled: true,
+        schedule: { type: "interval", everyMs: 60_000 },
+        projectId: ProjectId.make("project:test"),
+        threadMode: "new_thread",
+        workspaceStrategy: { type: "root" },
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      });
+      // A full disk refuses the write that moves the run out of 'running'.
+      yield* sql`CREATE TRIGGER refuse_release BEFORE UPDATE OF last_run_status ON scheduled_tasks
+        WHEN OLD.last_run_status = 'running'
+        BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END`;
+      const run = yield* service.runNow({ id: task.id }).pipe(Effect.exit, Effect.forkChild);
+      yield* Deferred.await(launched);
+      yield* TestClock.adjust("1 minute");
+      yield* sql`DROP TRIGGER refuse_release`;
+      yield* TestClock.adjust("1 minute");
+      yield* Fiber.join(run);
+      const [row] = yield* sql<{
+        last_run_status: string;
+        next_run_at: string | null;
+      }>`SELECT last_run_status, next_run_at FROM scheduled_tasks WHERE task_id = ${task.id}`;
+      // The due scan skips 'running' rows, so one refused write would stop the task for good.
+      assert.equal(row?.last_run_status, "failed");
+      assert.isNotNull(row?.next_run_at);
+    }).pipe(Effect.provide(layer));
+  }).pipe(
+    Effect.provideService(ServerActivation, Effect.never),
+    Effect.provide(SqlitePersistence.layerMemory),
+  ),
 );
 
 const restartAfterInterruptedRun = (
