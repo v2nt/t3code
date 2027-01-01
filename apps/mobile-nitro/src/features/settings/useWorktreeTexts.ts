@@ -4,6 +4,7 @@ import {
   type SettingsTextDrafts,
   withSentTexts,
   withSettingsTextDraft,
+  withoutSettingsTextDrafts,
 } from "@t3tools/client-runtime/settings-text-drafts";
 import type { ServerSettingsPatch } from "@t3tools/contracts/settings";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -22,16 +23,21 @@ export function useWorktreeTexts(props: {
   const [drafts, setDrafts] = useState<SettingsTextDrafts<WorktreeTextKey> | null>(null);
   const [discards, setDiscards] = useState(0);
   const [landed, setLanded] = useState<{
+    readonly targetsKey: string;
     readonly drafts: SettingsTextDrafts<WorktreeTextKey> | null;
     readonly patch: Partial<Record<WorktreeTextKey, string>>;
   } | null>(null);
   // The typed text stays until the server reports it back, so the field never shows the old value.
+  // Another selection's fields are not on screen, so its saved texts go at once.
   if (
     landed !== null &&
-    Object.entries(landed.patch).every(([key, text]) => saved[key as WorktreeTextKey] === text)
+    (landed.targetsKey !== targetsKey ||
+      Object.entries(landed.patch).every(([key, text]) => saved[key as WorktreeTextKey] === text))
   ) {
     setLanded(null);
-    setDrafts((current) => forgetSavedTextDrafts(current, landed.drafts, landed.patch));
+    setDrafts((current) =>
+      forgetSavedTextDrafts(current, landed.drafts, landed.targetsKey, landed.patch),
+    );
   }
   const { typed, patch } = readSettingsTextDrafts(drafts, targetsKey, saved);
   const changed = Object.keys(patch).length > 0;
@@ -39,15 +45,15 @@ export function useWorktreeTexts(props: {
     changed,
     /** For a reset: text typed before it must not be saved after it. */
     discard: () => {
-      setDrafts(null);
+      setDrafts((current) => withoutSettingsTextDrafts(current, targetsKey));
       setDiscards((count) => count + 1);
     },
     save: () => {
       if (!changed || drafts === null) return;
-      const sent = withSentTexts(drafts, patch);
+      const sent = withSentTexts(drafts, targetsKey, patch);
       setDrafts(sent);
       void write(patch).then((done) => {
-        if (done) setLanded({ drafts: sent, patch });
+        if (done) setLanded({ targetsKey, drafts: sent, patch });
       });
     },
     field: (key: WorktreeTextKey) => ({
